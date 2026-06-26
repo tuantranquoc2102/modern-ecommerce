@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build output / bundles
+dist/
+
+# Secrets & local env (compose/prod provide env directly)
+.env
+.env.*
+!.env.example
+
+# Logs & caches
+*.log
+.ruff_cache/
+.checkpoints/
+
+# OS
+.DS_Store

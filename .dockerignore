@@ -1,0 +1,12 @@
+node_modules
+**/node_modules
+dist
+**/dist
+.git
+.checkpoints
+.ruff_cache
+# Exclude the local .env so the CLI/services use compose-provided env (the local
+# .env points at localhost:5433, which is wrong inside the compose network).
+.env
+*.log
+apps/storefront/dist

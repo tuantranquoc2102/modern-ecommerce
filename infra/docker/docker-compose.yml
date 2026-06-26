@@ -1,0 +1,86 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ecom_postgres
+    environment:
+      POSTGRES_USER: ecom
+      POSTGRES_PASSWORD: ecom
+      POSTGRES_DB: ecom
+    ports:
+      - "5433:5432" # 5433 on host to avoid clashing with a local pg on 5432
+    volumes:
+      - ecom_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ecom -d ecom"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # One-shot: apply migrations, then exit. Gateway + worker wait for it.
+  # Uses the `migrate` target (has the Prisma CLI + schema).
+  migrate:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile
+      target: migrate
+    image: ecom-migrate:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://ecom:ecom@postgres:5432/ecom?schema=public
+    command: ["npm", "run", "db:migrate"]
+    restart: "no"
+
+  gateway-api:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile
+      target: runtime
+    image: ecom-app:latest
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://ecom:ecom@postgres:5432/ecom?schema=public
+      GATEWAY_PORT: "3000"
+      # Dev placeholders — override with real secrets (env_file / secrets) in prod.
+      LICENSE_ENC_KEY: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      LICENSE_HMAC_KEY: "dev-hmac"
+      ADMIN_API_TOKEN: "dev-admin-token"
+      STRIPE_WEBHOOK_SECRET: "whsec_dev"
+      STRIPE_SECRET_KEY: "sk_test_dev"
+      MOMO_PARTNER_CODE: "DEV"
+      MOMO_ACCESS_KEY: "dev"
+      MOMO_SECRET_KEY: "dev"
+      MOMO_IPN_URL: "http://gateway-api:3000/payments/momo/ipn"
+      PAYPAL_CLIENT_ID: "dev"
+      PAYPAL_CLIENT_SECRET: "dev"
+      PAYPAL_WEBHOOK_ID: "dev"
+      VIETQR_BANK_BIN: "970415"
+      VIETQR_ACCOUNT_NUMBER: "0011002345"
+      VIETQR_WEBHOOK_SECRET: "dev"
+    ports:
+      - "3000:3000"
+    command: ["node", "dist/gateway.cjs"]
+    restart: unless-stopped
+
+  relay-worker:
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile
+      target: runtime
+    image: ecom-app:latest
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://ecom:ecom@postgres:5432/ecom?schema=public
+      RELAY_POLL_MS: "2000"
+      SIGNED_URL_SECRET: "dev-signing-secret"
+      SIGNED_URL_BASE_URL: "https://cdn.local"
+    command: ["node", "dist/worker.cjs"]
+    restart: unless-stopped
+
+volumes:
+  ecom_pgdata:
