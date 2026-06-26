@@ -1,0 +1,427 @@
+// Hybrid E-Commerce Engine — Data Layer (Step 2)
+// PostgreSQL. Money is ALWAYS stored as integer minor units (VND minor == VND).
+// Concurrency-critical paths (vault checkout, idempotency, outbox) are documented
+// in ./migrations/000_atomic.sql — Prisma cannot express SKIP LOCKED / partial
+// unique indexes natively, so they are applied as raw SQL after `prisma migrate`.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum ProductKind {
+  PHYSICAL
+  DIGITAL
+  HYBRID // parent owns both physical and digital variants (book + audiobook)
+}
+
+enum ProductType {
+  PHYSICAL
+  DIGITAL
+}
+
+enum DigitalDelivery {
+  SIGNED_FILE // S3 object, delivered via time-bound signed URL
+  LICENSE_CODE // unique string drawn atomically from the vault
+}
+
+enum LicenseStatus {
+  AVAILABLE
+  RESERVED // held during an in-flight order, not yet paid
+  ASSIGNED // permanently bound to an order line
+  REVOKED
+}
+
+enum CheckoutShape {
+  DIGITAL // contact-only, no shipping
+  PHYSICAL
+  MIXED
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  PAID
+  PARTIALLY_FULFILLED
+  FULFILLED
+  CANCELLED
+  REFUNDED
+}
+
+enum PaymentProvider {
+  MOMO
+  VIETQR
+  STRIPE
+  PAYPAL
+}
+
+enum PaymentChannel {
+  APP
+  QR
+  WEB
+}
+
+enum PaymentStatus {
+  CREATED
+  PENDING
+  SUCCEEDED
+  FAILED
+  EXPIRED
+  REFUNDED
+}
+
+enum Currency {
+  VND
+  USD
+}
+
+enum FulfillmentStream {
+  PHYSICAL
+  DIGITAL
+}
+
+enum FulfillmentStatus {
+  PENDING
+  AWAITING_PICKUP // physical: label created, handed to carrier
+  IN_TRANSIT
+  DELIVERED
+  DIGITAL_READY // digital: grant minted, dispatched
+  FAILED
+}
+
+enum GrantKind {
+  SIGNED_FILE
+  LICENSE_CODE
+}
+
+enum GrantStatus {
+  ACTIVE
+  EXHAUSTED // attempts used up
+  EXPIRED
+  LOCKED // abuse guard tripped
+  REVOKED
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CATALOG  (P1 unified product, P5 independent stock)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Product {
+  id          String      @id @default(uuid()) @db.Uuid
+  slug        String      @unique
+  title       String
+  description String?
+  brand       String?
+  kind        ProductKind
+  active      Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  variants Variant[]
+
+  @@index([active, kind])
+  @@map("products")
+}
+
+/// A variant carries the ACTUAL product type and its OWN stock counter, so a
+/// single parent (HYBRID) can hold a PHYSICAL book + a DIGITAL audiobook with
+/// fully independent inventory.
+model Variant {
+  id         String      @id @default(uuid()) @db.Uuid
+  productId  String      @db.Uuid
+  sku        String      @unique
+  name       String
+  type       ProductType
+  priceMinor Int // integer minor units
+  currency   Currency
+
+  // PHYSICAL stock (ignored for DIGITAL variants)
+  stockOnHand   Int @default(0)
+  stockReserved Int @default(0)
+
+  // DIGITAL delivery config (null for PHYSICAL variants)
+  digitalDelivery DigitalDelivery?
+  digitalAssetId  String?          @db.Uuid
+
+  product      Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  digitalAsset DigitalAsset?  @relation(fields: [digitalAssetId], references: [id])
+  licenses     LicenseCode[]
+  orderLines   OrderLine[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId])
+  @@index([type])
+  @@map("variants")
+}
+
+/// Opaque reference to an encrypted S3 object. The storageKey is NEVER exposed
+/// to clients (P3); customers only ever receive minted signed URLs.
+model DigitalAsset {
+  id          String  @id @default(uuid()) @db.Uuid
+  storageKey  String  @unique // opaque S3 key, internal only
+  bucket      String
+  contentType String
+  sizeBytes   BigInt
+  checksum    String // sha256 for integrity
+  kmsKeyId    String? // server-side encryption key reference
+
+  variants Variant[]
+
+  createdAt DateTime @default(now())
+
+  @@map("digital_assets")
+}
+
+/// The License/Code Vault — a ledger of unique deterministic strings.
+/// `code` is stored encrypted-at-rest; revealed only via the dashboard reveal
+/// endpoint. Atomic allocation uses SELECT ... FOR UPDATE SKIP LOCKED (raw SQL).
+model LicenseCode {
+  id          String        @id @default(uuid()) @db.Uuid
+  variantId   String        @db.Uuid
+  codeCipher  String // encrypted unique code (AES-GCM)
+  codeHash    String // HMAC of plaintext for dedupe without decryption
+  status      LicenseStatus @default(AVAILABLE)
+  orderLineId String?       @db.Uuid @unique // bound 1:1 once ASSIGNED
+  reservedAt  DateTime?
+  assignedAt  DateTime?
+
+  variant   Variant    @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  orderLine OrderLine? @relation(fields: [orderLineId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  // No two identical codes for the same variant.
+  @@unique([variantId, codeHash])
+  // Hot path for allocation: find AVAILABLE codes per variant fast.
+  @@index([variantId, status])
+  @@map("license_codes")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// IDENTITY
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Customer {
+  id        String   @id @default(uuid()) @db.Uuid
+  email     String   @unique
+  phone     String?
+  createdAt DateTime @default(now())
+
+  orders Order[]
+  grants DownloadGrant[]
+
+  @@map("customers")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ORDERS  (P1 single aggregate, derived shape P4)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Order {
+  id            String        @id @default(uuid()) @db.Uuid
+  customerId    String        @db.Uuid
+  status        OrderStatus   @default(PENDING_PAYMENT)
+  shape         CheckoutShape // derived from line composition, not configured
+  currency      Currency
+
+  subtotalMinor Int
+  taxMinor      Int @default(0)
+  shippingMinor Int @default(0) // always 0 for DIGITAL shape
+  totalMinor    Int
+
+  contactEmail String
+  contactPhone String?
+
+  // Shipping fields are NULL for DIGITAL shape (no address collected).
+  shipAddress Json?
+
+  version Int @default(0) // optimistic concurrency for status transitions
+
+  customer     Customer            @relation(fields: [customerId], references: [id])
+  lines        OrderLine[]
+  payments     Payment[]
+  fulfillments FulfillmentRecord[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([customerId, createdAt])
+  @@index([status])
+  @@map("orders")
+}
+
+model OrderLine {
+  id            String      @id @default(uuid()) @db.Uuid
+  orderId       String      @db.Uuid
+  variantId     String      @db.Uuid
+  sku           String
+  productType   ProductType // snapshot at purchase time
+  quantity      Int
+  unitPriceMinor Int
+
+  order        Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variant      Variant            @relation(fields: [variantId], references: [id])
+  license      LicenseCode?
+  fulfillments FulfillmentRecord[]
+  grants       DownloadGrant[]
+
+  @@index([orderId])
+  @@map("order_lines")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PAYMENTS  (P2 payment is sole "paid" authority, P6 idempotent webhooks)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Payment {
+  id          String          @id @default(uuid()) @db.Uuid
+  orderId     String          @db.Uuid
+  provider    PaymentProvider
+  channel     PaymentChannel?
+  method      String // provider-specific method label
+  amountMinor Int
+  currency    Currency
+  status      PaymentStatus   @default(CREATED)
+
+  // Provider handles for reconciliation.
+  intentRef     String? // e.g. Stripe PaymentIntent id / MoMo orderId
+  providerTxnId String? // populated on capture
+
+  order  Order          @relation(fields: [orderId], references: [id])
+  events WebhookEvent[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // One in-flight intent per order+provider; safe-retry anchor.
+  @@unique([orderId, provider, intentRef])
+  @@index([status])
+  @@map("payments")
+}
+
+/// Append-only log of EVERY inbound webhook. The (provider, providerEventId)
+/// uniqueness IS the idempotency guarantee — a replayed webhook is verified but
+/// never re-processed, so credit/fulfillment is never injected twice (P6).
+model WebhookEvent {
+  id              String          @id @default(uuid()) @db.Uuid
+  provider        PaymentProvider
+  providerEventId String // gateway's own event id
+  paymentId       String?         @db.Uuid
+  eventType       String
+  signatureValid  Boolean
+  payload         Json // raw payload retained for audit/dispute
+  receivedAt      DateTime        @default(now())
+  processedAt     DateTime?
+
+  payment Payment? @relation(fields: [paymentId], references: [id])
+
+  @@unique([provider, providerEventId]) // ← idempotency key
+  @@index([eventType])
+  @@map("webhook_events")
+}
+
+/// Transactional outbox: ORDER.PAID and FULFILL.* are written here in the SAME
+/// db transaction that marks the payment succeeded, then relayed to the event
+/// bus by a poller. Guarantees the event is published exactly once (P2).
+model OutboxEvent {
+  id            String    @id @default(uuid()) @db.Uuid
+  aggregateType String // "Order" | "Fulfillment"
+  aggregateId   String    @db.Uuid
+  eventType     String // "ORDER.PAID" | "FULFILL.DIGITAL.READY" | ...
+  payload       Json
+  // Multi-worker safety: a relay worker atomically leases rows by stamping
+  // claimedAt (one UPDATE ... FOR UPDATE SKIP LOCKED), processes them, then sets
+  // publishedAt. A stale lease (worker crashed) is re-claimable after a timeout.
+  claimedAt     DateTime?
+  publishedAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([publishedAt, claimedAt, createdAt]) // poller scan
+  @@map("outbox_events")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FULFILLMENT  (two streams off one ORDER.PAID)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model FulfillmentRecord {
+  id          String            @id @default(uuid()) @db.Uuid
+  orderId     String            @db.Uuid
+  orderLineId String            @db.Uuid
+  stream      FulfillmentStream
+  status      FulfillmentStatus @default(PENDING)
+
+  // PHYSICAL stream
+  carrier        String? // GHTK | GHN
+  trackingNumber String?
+  labelUrl       String?
+
+  // DIGITAL stream
+  grantId String? @db.Uuid
+
+  // Populated when status = FAILED (e.g. VAULT_EXHAUSTED, MISSING_SHIPPING_ADDRESS).
+  failureReason String?
+
+  order     Order     @relation(fields: [orderId], references: [id])
+  orderLine OrderLine @relation(fields: [orderLineId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([orderId])
+  @@index([stream, status])
+  @@map("fulfillment_records")
+}
+
+/// A download grant for a DIGITAL line. Signed URLs are minted on-demand from
+/// this record and NEVER persisted as URLs. Enforces ≤3 attempts / ≤24h and
+/// carries abuse-guard counters (P3).
+model DownloadGrant {
+  id             String      @id @default(uuid()) @db.Uuid
+  orderLineId    String      @db.Uuid
+  customerId     String      @db.Uuid
+  kind           GrantKind
+  digitalAssetId String?     @db.Uuid // for SIGNED_FILE
+  licenseCodeId  String?     @db.Uuid @unique // for LICENSE_CODE
+  status         GrantStatus @default(ACTIVE)
+
+  maxAttempts Int      @default(3)
+  attempts    Int      @default(0)
+  expiresAt   DateTime // ≤ createdAt + 24h
+  lockedAt    DateTime? // set when abuse guard trips
+  lockReason  String?
+
+  orderLine OrderLine       @relation(fields: [orderLineId], references: [id])
+  customer  Customer        @relation(fields: [customerId], references: [id])
+  accesses  DownloadAccess[]
+
+  createdAt DateTime @default(now())
+
+  @@index([orderLineId])
+  @@index([customerId])
+  @@index([status, expiresAt])
+  @@map("download_grants")
+}
+
+/// Append-only access log per grant — feeds the geo-velocity abuse guard (P3).
+/// (A Redis sorted-set is used as a hot-path cache in front of this in prod.)
+model DownloadAccess {
+  id      String   @id @default(uuid()) @db.Uuid
+  grantId String   @db.Uuid
+  geo     String
+  atTime  DateTime @default(now())
+
+  grant DownloadGrant @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@index([grantId, atTime])
+  @@map("download_access")
+}
